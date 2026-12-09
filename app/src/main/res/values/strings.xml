@@ -1,0 +1,3 @@
+<resources>
+    <string name="service_desc">Рисует курсор поверх экрана и отправляет тапы и перетаскивания в точку курсора.</string>
+</resources>
