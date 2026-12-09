@@ -5,6 +5,7 @@ import android.accessibilityservice.GestureDescription
 import android.accessibilityservice.GestureDescription.StrokeDescription
 import android.content.Context
 import android.graphics.*
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.DisplayMetrics
@@ -12,15 +13,6 @@ import android.view.*
 import android.view.accessibility.AccessibilityEvent
 import kotlin.math.abs
 
-/**
- * ТЕСТОВЫЙ ПРОТОТИП.
- * Левая кнопка "M" включает/выключает режим тачпада.
- * Тачпад: движение пальца двигает курсор (относительно).
- *  - короткий тап        -> клик в точке курсора
- *  - удержание ~0.45 c   -> долгое нажатие в точке курсора (проба "ПКМ")
- *  - тап и сразу снова   -> перетаскивание: второй палец ведёт курсор, отпускание = drop
- *    зажатие (<0.3 c)       (первый тап тоже отправит клик)
- */
 class CursorService : AccessibilityService() {
 
     private lateinit var wm: WindowManager
@@ -35,14 +27,13 @@ class CursorService : AccessibilityService() {
     private lateinit var padParams: WindowManager.LayoutParams
 
     private var padOn = false
-    private var cx = 0f
-    private var cy = 0f
-    private val speed = 1.6f          // чувствительность тачпада
+    private var cx = -1f
+    private var cy = -1f
+    private val speed = 1.6f
     private val tapSlop get() = 12 * density
     private val longPressMs = 450L
     private val doubleTapMs = 300L
 
-    // состояние текущего касания
     private var lastX = 0f
     private var lastY = 0f
     private var startX = 0f
@@ -52,7 +43,6 @@ class CursorService : AccessibilityService() {
     private var lastTapUp = 0L
     private var dragMode = false
 
-    // состояние перетаскивания
     private var dragStroke: StrokeDescription? = null
     private var dragLastX = 0f
     private var dragLastY = 0f
@@ -68,38 +58,50 @@ class CursorService : AccessibilityService() {
         )
     }
 
+    private fun fullScreenParams(flags: Int): WindowManager.LayoutParams {
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            flags, PixelFormat.TRANSLUCENT
+        )
+        lp.gravity = Gravity.TOP or Gravity.START
+        if (Build.VERSION.SDK_INT >= 28) {
+            lp.layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+        }
+        return lp
+    }
+
     override fun onServiceConnected() {
         wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val dm = DisplayMetrics()
         @Suppress("DEPRECATION")
         wm.defaultDisplay.getRealMetrics(dm)
-        screenW = dm.widthPixels
-        screenH = dm.heightPixels
         density = dm.density
-        cx = screenW / 2f
-        cy = screenH / 2f
 
         val base = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
 
-        // 1) тачпад (снизу): полноэкранный, прозрачный
+        // 1) тачпад (снизу)
         padView = View(this)
-        padParams = WindowManager.LayoutParams(
-            screenW, screenH, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            base or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE, PixelFormat.TRANSLUCENT
-        ).apply { gravity = Gravity.TOP or Gravity.START }
+        padParams = fullScreenParams(base or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)
         padView.setOnTouchListener { _, e -> onPadTouch(e); true }
         wm.addView(padView, padParams)
 
-        // 2) курсор: полноэкранный, не принимает касания
+        // 2) курсор
         cursorView = CursorView(this, 3f * density)
         cursorView.visibility = View.INVISIBLE
-        val cp = WindowManager.LayoutParams(
-            screenW, screenH, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            base or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE, PixelFormat.TRANSLUCENT
-        ).apply { gravity = Gravity.TOP or Gravity.START }
-        wm.addView(cursorView, cp)
+        cursorView.onSize = { w, h ->
+            screenW = w
+            screenH = h
+            if (cx < 0f) { cx = w / 2f; cy = h / 2f }
+            cx = cx.coerceIn(0f, w - 1f)
+            cy = cy.coerceIn(0f, h - 1f)
+            cursorView.setPos(cx, cy)
+        }
+        wm.addView(cursorView, fullScreenParams(base or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE))
 
         // 3) кнопка включения
         val size = (48 * density).toInt()
@@ -174,7 +176,6 @@ class CursorService : AccessibilityService() {
         )
     }
 
-    // ---- перетаскивание через continueStroke ----
     private fun startDrag() {
         dragLastX = cx; dragLastY = cy; dragReady = false; dragEnding = false
         val p = Path().apply { moveTo(cx, cy) }
@@ -226,13 +227,12 @@ class CursorService : AccessibilityService() {
     }
 }
 
-/** Пиксельная стрелка в стиле Java: белая заливка, чёрная обводка, без сглаживания. */
 class CursorView(ctx: Context, private val scale: Float) : View(ctx) {
     private var px = 0f
     private var py = 0f
+    var onSize: ((Int, Int) -> Unit)? = null
     private val paint = Paint().apply { isAntiAlias = false; isFilterBitmap = false }
 
-    // '#' чёрный, '.' белый
     private val art = arrayOf(
         "#...........",
         "##..........",
@@ -256,8 +256,12 @@ class CursorView(ctx: Context, private val scale: Float) : View(ctx) {
 
     fun setPos(x: Float, y: Float) { px = x; py = y; invalidate() }
 
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        onSize?.invoke(w, h)
+    }
+
     override fun onDraw(c: Canvas) {
-        // белую заливку красим там, где '.' внутри контура (между чёрными пикселями строки)
         for (r in art.indices) {
             val row = art[r]
             val first = row.indexOf('#')
@@ -266,10 +270,8 @@ class CursorView(ctx: Context, private val scale: Float) : View(ctx) {
             for (i in first..last) {
                 val ch = row[i]
                 paint.color = if (ch == '#') Color.BLACK else Color.WHITE
-                if (ch == '#' || (i in first..last && ch == '.')) {
-                    c.drawRect(px + i * scale, py + r * scale,
-                        px + (i + 1) * scale, py + (r + 1) * scale, paint)
-                }
+                c.drawRect(px + i * scale, py + r * scale,
+                    px + (i + 1) * scale, py + (r + 1) * scale, paint)
             }
         }
     }
